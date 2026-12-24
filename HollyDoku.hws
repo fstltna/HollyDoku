@@ -1,0 +1,1053 @@
+/*
+**  HollyDoku - a cat placement logic puzzle for Hollywood
+**
+**  Put one cat in every row, every column and every coloured room.
+**  Cats never touch each other, not even at the corners.
+**
+**  All graphics are drawn with vector commands and all sounds are
+**  synthesised at startup, so this script needs no other files.
+**
+**  Run:      Hollywood HollyDoku.hws
+**  Compile:  Hollywood HollyDoku.hws -compile HollyDoku -exetype <platform>
+*/
+
+@VERSION 7,0
+@APPTITLE "HollyDoku"
+@APPVERSION "$VER: HollyDoku 1.0 (23.12.26)"
+@APPAUTHOR "Marisa Giancarla"
+@APPDESCRIPTION "Cat placement logic puzzle"
+@APPIDENTIFIER "club.gameplayer.hollydoku"
+
+@DISPLAY {Title = "HollyDoku", Width = 800, Height = 600, Sizeable = True, ScaleMode = #SCALEMODE_AUTO, FitScale = True, SmoothScale = True}
+
+; ---------------------------------------------------------------- settings
+Const #MINSIZE = 5
+Const #MAXSIZE = 9
+Const #MAXHEARTS = 3
+Const #MAXHINTS = 3
+
+Const #BOARDX = 20
+Const #BOARDY = 20
+Const #BOARDPIX = 560
+Const #PANELX = 604
+Const #PANELW = 176
+
+; what a cell can contain
+Const #CELLEMPTY = 0
+Const #CELLMARK = 1
+Const #CELLCAT = 2
+Const #CELLWRONG = 3
+
+; what the game is doing
+Const #STPLAY = 0
+Const #STHELP = 1
+Const #STWON = 2
+Const #STLOST = 3
+
+; user interface colours
+Const #COLBACK = $FBF3E4
+Const #COLINK = $43342C
+Const #COLSOFT = $8A776A
+Const #COLBUTTON = $EADBC3
+Const #COLACTIVE = $E9854A
+Const #COLHEART = $DE4B5B
+Const #COLNOHEART = $DCCDB8
+Const #COLWHITE = $FFFFFF
+
+; button numbers (a size button is #BTSIZE plus the board size)
+Const #BTCAT = 1
+Const #BTMARK = 2
+Const #BTHINT = 3
+Const #BTUNDO = 4
+Const #BTAUTO = 5
+Const #BTSOUND = 6
+Const #BTNEW = 7
+Const #BTHELP = 8
+Const #BTRETRY = 9
+Const #BTCLOSE = 10
+Const #BTSIZE = 100
+
+; tables written like this start at index 0
+roomcols = {$F6B8A8, $A9D3EE, $F7DD8C, $B5DDA2, $CDB7EA, $F3B5D5, $9FDCD2, $D9C2A3, $BCC4D0}
+
+; fur, belly/muzzle and stripe colour of each cat
+furcols = {$E8923F, $8C95A1, $3A3A42, $FBF7F0, $C9A27A, $6E5140, $F2C27B, $5B6B7E, $D8743C}
+muzcols = {$FFF1DE, $F2F4F6, $FFFFFF, $FFFFFF, $F6E8D6, $E9D3BE, $FFF6E6, $E6ECF2, $FFFFFF}
+strcols = {$B9641F, $646D79, $3A3A42, $E3D9CB, $6A4B35, $4A3427, $D79A4A, $3E4B5B, $4A3A35}
+
+; saved between sessions; LoadPrefs() overwrites these defaults
+prefs = {boardsize = 6, sound = True, automark = True, solved = 0, best5 = 0, best6 = 0, best7 = 0, best8 = 0, best9 = 0}
+
+; ---------------------------------------------------------------- game state
+n = 6               ; cells per side
+room = {}           ; room number of each cell, 0 to n-1
+solution = {}       ; column of the cat in each row
+cells = {}          ; what the player sees in each cell
+history = {}        ; snapshots for undo
+histcount = 0
+hearts = #MAXHEARTS
+hints = #MAXHINTS
+hintused = False
+found = 0
+tool = #CELLCAT
+gstate = #STPLAY
+elapsed = 0
+lasttime = 0
+lastsecond = -1
+wintick = 0
+blinkroom = -1
+newbest = False
+curr = 0            ; keyboard cursor
+curc = 0
+showcursor = False
+msg1 = ""
+msg2 = ""
+buttons = {}
+btcount = 0
+
+; ================================================================ puzzle generator
+
+; Fill a table with 0 to num-1 in random order
+Function p_Shuffled(num)
+	Local t = {}
+	For Local i = 0 To num - 1
+		t[i] = i
+	Next
+	For Local i = num - 1 To 1 Step -1
+		Local j = Rnd(i + 1)
+		Local tmp = t[i]
+		t[i] = t[j]
+		t[j] = tmp
+	Next
+	Return(t)
+EndFunction
+
+; Place cats row by row: no shared columns, no touching corners
+Function p_PlaceCats(row, used)
+	If row = n Then Return(True)
+	Local order = p_Shuffled(n)
+	For Local i = 0 To n - 1
+		Local c = order[i]
+		Local ok = True
+		If used[c] = True Then ok = False
+		If row > 0
+			If Abs(solution[row - 1] - c) < 2 Then ok = False
+		EndIf
+		If ok = True
+			used[c] = True
+			solution[row] = c
+			If p_PlaceCats(row + 1, used) = True Then Return(True)
+			used[c] = False
+		EndIf
+	Next
+	Return(False)
+EndFunction
+
+; Room number of a cell, or -1 when outside the board or unassigned
+Function p_RoomAt(r, c)
+	If (r < 0) Or (c < 0) Or (r >= n) Or (c >= n) Then Return(-1)
+	Return(room[r * n + c])
+EndFunction
+
+; Row and column of the neighbour in direction 0 to 3
+Function p_Neighbour(r, c, dir)
+	If dir = 0 Then Return(r - 1, c)
+	If dir = 1 Then Return(r + 1, c)
+	If dir = 2 Then Return(r, c - 1)
+	Return(r, c + 1)
+EndFunction
+
+; Start one room under each cat and let the rooms grow at random
+Function p_GrowRooms()
+	For Local i = 0 To n * n - 1
+		room[i] = -1
+	Next
+	For Local r = 0 To n - 1
+		room[r * n + solution[r]] = r
+	Next
+	Local left = n * n - n
+	While left > 0
+		Local order = p_Shuffled(n * n)
+		For Local i = 0 To n * n - 1
+			Local r = Int(order[i] / n)
+			Local c = order[i] - r * n
+			If room[order[i]] = -1
+				Local nr, nc = p_Neighbour(r, c, Rnd(4))
+				Local other = p_RoomAt(nr, nc)
+				If other >= 0
+					room[order[i]] = other
+					left = left - 1
+				EndIf
+			EndIf
+		Next
+	Wend
+EndFunction
+
+; Look for a solution that differs from the intended one
+Function p_FindOther(row, usedcol, usedroom, alt, differs)
+	If row = n Then Return(differs)
+	For Local c = 0 To n - 1
+		If usedcol[c] = False
+			Local rm = room[row * n + c]
+			Local ok = True
+			If usedroom[rm] = True Then ok = False
+			If row > 0
+				If Abs(alt[row - 1] - c) < 2 Then ok = False
+			EndIf
+			If ok = True
+				Local d = differs
+				If c <> solution[row] Then d = True
+				usedcol[c] = True
+				usedroom[rm] = True
+				alt[row] = c
+				If p_FindOther(row + 1, usedcol, usedroom, alt, d) = True Then Return(True)
+				usedcol[c] = False
+				usedroom[rm] = False
+			EndIf
+		EndIf
+	Next
+	Return(False)
+EndFunction
+
+; Is a room still in one piece when cell "skip" is taken away?
+Function p_StaysConnected(rm, skip)
+	Local total = 0
+	Local start = -1
+	Local seen = {}
+	For Local i = 0 To n * n - 1
+		seen[i] = False
+		If (room[i] = rm) And (i <> skip)
+			total = total + 1
+			start = i
+		EndIf
+	Next
+	If total = 0 Then Return(False)
+	Local queue = {}
+	queue[0] = start
+	seen[start] = True
+	Local head = 0
+	Local tail = 1
+	While head < tail
+		Local r = Int(queue[head] / n)
+		Local c = queue[head] - r * n
+		head = head + 1
+		For Local dir = 0 To 3
+			Local nr, nc = p_Neighbour(r, c, dir)
+			If p_RoomAt(nr, nc) = rm
+				Local k = nr * n + nc
+				If (k <> skip) And (seen[k] = False)
+					seen[k] = True
+					queue[tail] = k
+					tail = tail + 1
+				EndIf
+			EndIf
+		Next
+	Wend
+	If tail = total Then Return(True)
+	Return(False)
+EndFunction
+
+; Spoil a second solution by handing one of its cells to a room next door
+Function p_BreakOther(alt)
+	Local rows = p_Shuffled(n)
+	For Local i = 0 To n - 1
+		Local r = rows[i]
+		Local c = alt[r]
+		If c <> solution[r]
+			Local k = r * n + c
+			If p_StaysConnected(room[k], k) = True
+				Local dirs = p_Shuffled(4)
+				For Local j = 0 To 3
+					Local nr, nc = p_Neighbour(r, c, dirs[j])
+					Local other = p_RoomAt(nr, nc)
+					If (other >= 0) And (other <> room[k])
+						room[k] = other
+						Return(True)
+					EndIf
+				Next
+			EndIf
+		EndIf
+	Next
+	Return(False)
+EndFunction
+
+; Build a puzzle that has exactly one solution
+Function p_Generate()
+	Local done = False
+	While done = False
+		solution = {}
+		room = {}
+		Local used = {}
+		For Local i = 0 To n - 1
+			used[i] = False
+		Next
+		p_PlaceCats(0, used)
+		p_GrowRooms()
+
+		Local tries = 0
+		While (done = False) And (tries < 150)
+			Local usedcol = {}
+			Local usedroom = {}
+			Local alt = {}
+			For Local i = 0 To n - 1
+				usedcol[i] = False
+				usedroom[i] = False
+			Next
+			If p_FindOther(0, usedcol, usedroom, alt, False) = False
+				done = True
+			Else
+				tries = tries + 1
+				If p_BreakOther(alt) = False Then tries = 150
+			EndIf
+		Wend
+	Wend
+EndFunction
+
+; ================================================================ sound
+
+Function p_MakeSounds()
+	Local rate = 11025
+
+	; meow: the pitch rises and falls while the "mouth" opens and closes
+	Local pcm = {}
+	Local num = 5000
+	Local phase = 0
+	For Local i = 0 To num - 1
+		Local t = i / num
+		Local swell = Sin(t * #PI)
+		phase = phase + (430 + 330 * swell) / rate * 2 * #PI
+		Local open = swell * swell
+		Local v = Sin(phase) + open * 0.7 * Sin(phase * 2) + open * 0.45 * Sin(phase * 3)
+		pcm[i] = Int(v * 50 * Sqrt(swell))
+	Next
+	CreateSample(1, pcm, rate)
+
+	; hiss: fading noise
+	pcm = {}
+	num = 3000
+	For Local i = 0 To num - 1
+		pcm[i] = Int((Rnd(121) - 60) * (1 - i / num))
+	Next
+	CreateSample(2, pcm, rate)
+
+	; tick for marks: a very short blip followed by silence
+	pcm = {}
+	num = 1200
+	For Local i = 0 To num - 1
+		pcm[i] = 0
+		If i < 260
+			pcm[i] = Int(45 * (1 - i / 260) * Sin(i / rate * 2 * #PI * 900))
+		EndIf
+	Next
+	CreateSample(3, pcm, rate)
+
+	; win: four rising notes
+	pcm = {}
+	Local notes = {523, 659, 784, 1047}
+	num = 1500
+	For Local k = 0 To 3
+		For Local i = 0 To num - 1
+			pcm[k * num + i] = Int(70 * (1 - i / num) * Sin(i / rate * 2 * #PI * notes[k]))
+		Next
+	Next
+	CreateSample(4, pcm, rate)
+EndFunction
+
+Function p_Play(id)
+	If prefs.sound = True Then PlaySample(id)
+EndFunction
+
+; ================================================================ drawing helpers
+
+Function p_R(v)
+	Return(Floor(v + 0.5))
+EndFunction
+
+; Ellipse() wants the top-left corner; this one takes the centre
+Function p_Oval(cx, cy, rx, ry, col)
+	Local irx = Max(1, p_R(rx))
+	Local iry = Max(1, p_R(ry))
+	Ellipse(p_R(cx) - irx, p_R(cy) - iry, irx, iry, col)
+EndFunction
+
+; Closed shape from absolute points. "pts" holds num pairs of x and y.
+Function p_Shape(pts, num, col)
+	Local minx = pts[0]
+	Local miny = pts[1]
+	For Local i = 1 To num - 1
+		minx = Min(minx, pts[i * 2])
+		miny = Min(miny, pts[i * 2 + 1])
+	Next
+	minx = Floor(minx)
+	miny = Floor(miny)
+	Local v = {}
+	For Local i = 0 To num - 1
+		v[i * 2] = pts[i * 2] - minx
+		v[i * 2 + 1] = pts[i * 2 + 1] - miny
+	Next
+	v[num * 2] = v[0]
+	v[num * 2 + 1] = v[1]
+	Polygon(minx, miny, v, num + 1, col)
+EndFunction
+
+; Straight line of any thickness
+Function p_Stroke(x1, y1, x2, y2, thick, col)
+	Local dx = x2 - x1
+	Local dy = y2 - y1
+	Local dist = Sqrt(dx * dx + dy * dy)
+	Local ox = -dy / dist * thick / 2
+	Local oy = dx / dist * thick / 2
+	p_Shape({x1 + ox, y1 + oy, x2 + ox, y2 + oy, x2 - ox, y2 - oy, x1 - ox, y1 - oy}, 4, col)
+EndFunction
+
+Function p_Text(x, y, txt, fontid, col)
+	UseFont(fontid)
+	SetFontStyle(#ANTIALIAS)
+	SetFontColor(col)
+	TextOut(p_R(x), p_R(y), txt)
+EndFunction
+
+; Text centred inside a rectangle
+Function p_TextBox(x, y, w, h, txt, fontid, col)
+	UseFont(fontid)
+	SetFontStyle(#ANTIALIAS)
+	SetFontColor(col)
+	TextOut(p_R(x + (w - TextWidth(txt)) / 2), p_R(y + (h - TextHeight(txt)) / 2), txt)
+EndFunction
+
+Function p_Heart(cx, cy, s, col)
+	p_Oval(cx - s * 0.24, cy - s * 0.12, s * 0.27, s * 0.27, col)
+	p_Oval(cx + s * 0.24, cy - s * 0.12, s * 0.27, s * 0.27, col)
+	p_Shape({cx - s * 0.47, cy + s * 0.03, cx + s * 0.47, cy + s * 0.03, cx, cy + s * 0.52}, 3, col)
+EndFunction
+
+; Cat face centred on cx, cy inside a square with sides of s pixels
+Function p_DrawCat(cx, cy, s, coat, blink)
+	Local fur = furcols[coat]
+	Local muz = muzcols[coat]
+	Local str = strcols[coat]
+	Local ink = $33261F
+	Local o = Max(1.5, s * 0.03)
+	cy = cy + s * 0.06
+
+	; outline first, slightly larger, then the fur on top
+	For Local side = -1 To 1 Step 2
+		p_Shape({cx + side * (s * 0.37 + o), cy + s * 0.02, cx + side * (s * 0.35 + o), cy - s * 0.44 - o * 1.6, cx + side * (s * 0.03 - o), cy - s * 0.22 - o}, 3, ink)
+	Next
+	p_Oval(cx, cy, s * 0.38 + o, s * 0.31 + o, ink)
+	For Local side = -1 To 1 Step 2
+		p_Shape({cx + side * s * 0.36, cy, cx + side * s * 0.34, cy - s * 0.42, cx + side * s * 0.05, cy - s * 0.22}, 3, fur)
+		p_Shape({cx + side * s * 0.31, cy - s * 0.16, cx + side * s * 0.31, cy - s * 0.35, cx + side * s * 0.15, cy - s * 0.22}, 3, $F2A3A3)
+	Next
+	p_Oval(cx, cy, s * 0.38, s * 0.31, fur)
+
+	; forehead stripes
+	For Local i = -1 To 1
+		p_Stroke(cx + i * s * 0.09, cy - s * 0.27 + Abs(i) * s * 0.02, cx + i * s * 0.07, cy - s * 0.15, s * 0.035, str)
+	Next
+
+	; muzzle
+	p_Oval(cx - s * 0.08, cy + s * 0.13, s * 0.12, s * 0.1, muz)
+	p_Oval(cx + s * 0.08, cy + s * 0.13, s * 0.12, s * 0.1, muz)
+
+	; eyes
+	For Local side = -1 To 1 Step 2
+		Local ex = cx + side * s * 0.17
+		Local ey = cy - s * 0.02
+		If blink = True
+			p_Stroke(ex - s * 0.07, ey, ex + s * 0.07, ey, Max(2, s * 0.03), ink)
+		Else
+			p_Oval(ex, ey, s * 0.075, s * 0.085, ink)
+			p_Oval(ex, ey, s * 0.06, s * 0.07, $D9EC8B)
+			p_Oval(ex, ey, s * 0.03, s * 0.062, ink)
+			p_Oval(ex + s * 0.02, ey - s * 0.03, s * 0.014, s * 0.014, #COLWHITE)
+		EndIf
+	Next
+
+	; nose, mouth and whiskers
+	p_Shape({cx - s * 0.045, cy + s * 0.06, cx + s * 0.045, cy + s * 0.06, cx, cy + s * 0.105}, 3, $E0707A)
+	Local w = Max(1.2, s * 0.018)
+	p_Stroke(cx, cy + s * 0.1, cx, cy + s * 0.14, w, ink)
+	For Local side = -1 To 1 Step 2
+		p_Stroke(cx, cy + s * 0.14, cx + side * s * 0.06, cy + s * 0.17, w, ink)
+		p_Stroke(cx + side * s * 0.21, cy + s * 0.11, cx + side * s * 0.45, cy + s * 0.07, w, ink)
+		p_Stroke(cx + side * s * 0.21, cy + s * 0.15, cx + side * s * 0.44, cy + s * 0.18, w, ink)
+	Next
+EndFunction
+
+; ================================================================ screen
+
+Function p_Button(id, x, y, w, h, txt, active)
+	Local back = #COLBUTTON
+	Local ink = #COLINK
+	If active = True
+		back = #COLACTIVE
+		ink = #COLWHITE
+	EndIf
+	Box(x, y, w, h, back, {RoundLevel = 30})
+	p_TextBox(x, y, w, h, txt, 2, ink)
+	buttons[btcount] = {id = id, x = x, y = y, w = w, h = h}
+	btcount = btcount + 1
+EndFunction
+
+Function p_TimeText(ms)
+	Local secs = Int(ms / 1000)
+	Local mins = Int(secs / 60)
+	secs = secs - mins * 60
+	If secs < 10 Then Return(mins .. ":0" .. secs)
+	Return(mins .. ":" .. secs)
+EndFunction
+
+; Pixel position of a grid line, so that cells always fill the board exactly
+Function p_Grid(i)
+	Return(p_R(i * #BOARDPIX / n))
+EndFunction
+
+Function p_DrawBoard()
+	Local size = #BOARDPIX / n
+
+	; coloured rooms with a thin grid
+	For Local r = 0 To n - 1
+		For Local c = 0 To n - 1
+			Local x = #BOARDX + p_Grid(c)
+			Local y = #BOARDY + p_Grid(r)
+			Box(x, y, p_Grid(c + 1) - p_Grid(c), p_Grid(r + 1) - p_Grid(r), #COLWHITE)
+			Box(x + 1, y + 1, p_Grid(c + 1) - p_Grid(c) - 1, p_Grid(r + 1) - p_Grid(r) - 1, roomcols[room[r * n + c]])
+		Next
+	Next
+
+	; thick walls between the rooms
+	For Local r = 0 To n - 1
+		For Local c = 0 To n - 1
+			Local x = #BOARDX + p_Grid(c)
+			Local y = #BOARDY + p_Grid(r)
+			Local rm = room[r * n + c]
+			If p_RoomAt(r, c - 1) <> rm
+				Box(x - 2, y - 2, 4, p_Grid(r + 1) - p_Grid(r) + 4, #COLINK)
+			EndIf
+			If p_RoomAt(r - 1, c) <> rm
+				Box(x - 2, y - 2, p_Grid(c + 1) - p_Grid(c) + 4, 4, #COLINK)
+			EndIf
+		Next
+	Next
+	Box(#BOARDX + #BOARDPIX - 2, #BOARDY - 2, 4, #BOARDPIX + 4, #COLINK)
+	Box(#BOARDX - 2, #BOARDY + #BOARDPIX - 2, #BOARDPIX + 4, 4, #COLINK)
+
+	; marks and cats
+	For Local r = 0 To n - 1
+		For Local c = 0 To n - 1
+			Local cx = #BOARDX + (c + 0.5) * size
+			Local cy = #BOARDY + (r + 0.5) * size
+			Local what = cells[r * n + c]
+			If what = #CELLMARK
+				Local d = size * 0.11
+				p_Stroke(cx - d, cy - d, cx + d, cy + d, size * 0.05, #COLSOFT)
+				p_Stroke(cx - d, cy + d, cx + d, cy - d, size * 0.05, #COLSOFT)
+			ElseIf what = #CELLWRONG
+				Local d = size * 0.2
+				p_Stroke(cx - d, cy - d, cx + d, cy + d, size * 0.09, #COLHEART)
+				p_Stroke(cx - d, cy + d, cx + d, cy - d, size * 0.09, #COLHEART)
+			ElseIf what = #CELLCAT
+				Local hop = 0
+				If gstate = #STWON Then hop = Abs(Sin(wintick * 0.6 + r * 0.7)) * size * 0.12
+				Local shut = False
+				If blinkroom = room[r * n + c] Then shut = True
+				p_DrawCat(cx, cy - hop, size * 0.92, room[r * n + c], shut)
+			EndIf
+		Next
+	Next
+
+	; keyboard cursor
+	If showcursor = True
+		Local x = #BOARDX + p_Grid(curc)
+		Local y = #BOARDY + p_Grid(curr)
+		Local w = p_Grid(curc + 1) - p_Grid(curc)
+		Local h = p_Grid(curr + 1) - p_Grid(curr)
+		Box(x + 3, y + 3, w - 6, 4, #COLACTIVE)
+		Box(x + 3, y + h - 7, w - 6, 4, #COLACTIVE)
+		Box(x + 3, y + 3, 4, h - 6, #COLACTIVE)
+		Box(x + w - 7, y + 3, 4, h - 6, #COLACTIVE)
+	EndIf
+EndFunction
+
+Function p_DrawPanel()
+	Local x = #PANELX
+	Local half = 84
+
+	p_Text(x, 14, "HollyDoku", 4, #COLINK)
+
+	For Local i = 0 To #MAXHEARTS - 1
+		Local col = #COLHEART
+		If i >= hearts Then col = #COLNOHEART
+		p_Heart(x + 13 + i * 32, 74, 26, col)
+	Next
+	UseFont(3)
+	Local clock = p_TimeText(elapsed)
+	p_Text(x + #PANELW - TextWidth(clock), 62, clock, 3, #COLINK)
+	p_Text(x, 98, "Cats found: " .. found .. " of " .. n, 2, #COLSOFT)
+
+	Local catsel = False
+	Local marksel = False
+	If tool = #CELLCAT
+		catsel = True
+	Else
+		marksel = True
+	EndIf
+	p_Button(#BTCAT, x, 130, half, 44, "Cat", catsel)
+	p_Button(#BTMARK, x + 92, 130, half, 44, "Mark", marksel)
+	p_Button(#BTHINT, x, 184, half, 36, "Hint " .. hints, False)
+	p_Button(#BTUNDO, x + 92, 184, half, 36, "Undo", False)
+
+	Local txt = "Auto-mark off"
+	If prefs.automark = True Then txt = "Auto-mark on"
+	p_Button(#BTAUTO, x, 230, #PANELW, 32, txt, False)
+	txt = "Sound off"
+	If prefs.sound = True Then txt = "Sound on"
+	p_Button(#BTSOUND, x, 270, #PANELW, 32, txt, False)
+
+	p_Text(x, 318, "Board size", 2, #COLSOFT)
+	For Local i = #MINSIZE To #MAXSIZE
+		Local sel = False
+		If i = n Then sel = True
+		p_Button(#BTSIZE + i, x + (i - #MINSIZE) * 36, 342, 32, 32, i .. "", sel)
+	Next
+	p_Button(#BTNEW, x, 386, #PANELW, 40, "New puzzle", False)
+	p_Button(#BTHELP, x, 434, #PANELW, 32, "How to play", False)
+
+	Local best = prefs["best" .. n]
+	txt = "Best time: none yet"
+	If best > 0 Then txt = "Best time: " .. p_TimeText(best)
+	p_Text(x, 480, txt, 1, #COLSOFT)
+	p_Text(x, 500, "Puzzles solved: " .. prefs.solved, 1, #COLSOFT)
+
+	p_Text(x, 534, msg1, 1, #COLINK)
+	p_Text(x, 554, msg2, 1, #COLINK)
+EndFunction
+
+; Card in the middle of the board. Its buttons replace all others.
+Function p_Card(w, h, title)
+	btcount = 0
+	Local x = #BOARDX + (#BOARDPIX - w) / 2
+	Local y = #BOARDY + (#BOARDPIX - h) / 2
+	Box(x - 4, y - 4, w + 8, h + 8, #COLINK, {RoundLevel = 12})
+	Box(x, y, w, h, #COLBACK, {RoundLevel = 12})
+	p_TextBox(x, y + 18, w, 40, title, 4, #COLINK)
+	Return(x, y)
+EndFunction
+
+Function p_DrawHelp()
+	Local x, y = p_Card(480, 440, "How to play")
+	Local lines = {"Every row, every column and every coloured", "room is home to exactly one cat.", "Cats never touch, not even at the corners.", "", "Left click: use the Cat or Mark tool", "Right click: mark a cell that has no cat", "Keyboard: cursor keys, Return for a cat,", "Space for a mark", "", "A wrong cat costs a heart. Lose all three", "and the cats walk out."}
+	For Local i = 0 To 10
+		p_Text(x + 36, y + 78 + i * 25, lines[i], 2, #COLINK)
+	Next
+	p_Button(#BTCLOSE, x + 150, y + 372, 180, 44, "Play", True)
+EndFunction
+
+Function p_DrawWon()
+	Local x, y = p_Card(400, 310, "Purrfect!")
+	For Local i = 0 To 2
+		p_DrawCat(x + 110 + i * 90, y + 112, 80, (i * 3 + n) % 9, False)
+	Next
+	p_TextBox(x, y + 164, 400, 26, "Solved in " .. p_TimeText(elapsed), 3, #COLINK)
+	Local txt = "Every cat has found its room."
+	If newbest = True Then txt = "That is a new best time!"
+	If hintused = True Then txt = "Solve without hints to set a best time."
+	p_TextBox(x, y + 196, 400, 24, txt, 2, #COLSOFT)
+	p_Button(#BTNEW, x + 110, y + 240, 180, 44, "New puzzle", True)
+EndFunction
+
+Function p_DrawLost()
+	Local x, y = p_Card(400, 290, "Out of hearts")
+	p_DrawCat(x + 200, y + 112, 90, 2, True)
+	p_TextBox(x, y + 168, 400, 24, "The cats have wandered off.", 2, #COLSOFT)
+	p_Button(#BTRETRY, x + 30, y + 218, 160, 44, "Try again", True)
+	p_Button(#BTNEW, x + 210, y + 218, 160, 44, "New puzzle", False)
+EndFunction
+
+Function p_Redraw()
+	btcount = 0
+	Box(0, 0, 800, 600, #COLBACK)
+	p_DrawPanel()
+	p_DrawBoard()
+	If gstate = #STHELP
+		p_DrawHelp()
+	ElseIf gstate = #STLOST
+		p_DrawLost()
+	ElseIf (gstate = #STWON) And (wintick >= 20)
+		p_DrawWon()
+	EndIf
+	Flip()
+EndFunction
+
+; ================================================================ game rules
+
+Function p_Say(a, b)
+	msg1 = a
+	msg2 = b
+EndFunction
+
+; Clear the board but keep the current puzzle
+Function p_StartBoard()
+	cells = {}
+	For Local i = 0 To n * n - 1
+		cells[i] = #CELLEMPTY
+	Next
+	history = {}
+	histcount = 0
+	hearts = #MAXHEARTS
+	hints = #MAXHINTS
+	hintused = False
+	newbest = False
+	found = 0
+	elapsed = 0
+	lasttime = GetTimer(1)
+	lastsecond = -1
+	wintick = 0
+	blinkroom = -1
+	curr = 0
+	curc = 0
+	gstate = #STPLAY
+	p_Say("Find a home for", "every cat.")
+EndFunction
+
+Function p_NewPuzzle()
+	Box(0, 0, 800, 600, #COLBACK)
+	p_TextBox(0, 0, 800, 600, "Herding cats...", 4, #COLINK)
+	Flip()
+	p_Generate()
+	p_StartBoard()
+	p_Redraw()
+EndFunction
+
+Function p_Remember()
+	Local copy = {}
+	For Local i = 0 To n * n - 1
+		copy[i] = cells[i]
+	Next
+	history[histcount] = copy
+	histcount = histcount + 1
+EndFunction
+
+; Wrong guesses stay on the board, because the heart is gone as well
+Function p_Undo()
+	If histcount = 0
+		p_Say("Nothing to undo.", "")
+		Return
+	EndIf
+	histcount = histcount - 1
+	Local old = history[histcount]
+	found = 0
+	For Local i = 0 To n * n - 1
+		If cells[i] <> #CELLWRONG Then cells[i] = old[i]
+		If cells[i] = #CELLCAT Then found = found + 1
+	Next
+	p_Say("Undone.", "")
+EndFunction
+
+; Does a cat at r1, c1 rule out a cat at r2, c2?
+Function p_Conflict(r1, c1, r2, c2)
+	If (r1 = r2) Or (c1 = c2) Then Return(True)
+	If room[r1 * n + c1] = room[r2 * n + c2] Then Return(True)
+	If (Abs(r1 - r2) < 2) And (Abs(c1 - c2) < 2) Then Return(True)
+	Return(False)
+EndFunction
+
+Function p_Win()
+	gstate = #STWON
+	wintick = 0
+	showcursor = False
+	prefs.solved = prefs.solved + 1
+	Local key = "best" .. n
+	If hintused = False
+		If (prefs[key] = 0) Or (elapsed < prefs[key])
+			prefs[key] = elapsed
+			newbest = True
+		EndIf
+	EndIf
+	SavePrefs(prefs)
+	p_Say("All cats are home!", "")
+	p_Play(4)
+EndFunction
+
+; The cell is known to be right
+Function p_PutCat(r, c)
+	cells[r * n + c] = #CELLCAT
+	found = found + 1
+	If prefs.automark = True
+		For Local r2 = 0 To n - 1
+			For Local c2 = 0 To n - 1
+				If cells[r2 * n + c2] = #CELLEMPTY
+					If p_Conflict(r, c, r2, c2) = True Then cells[r2 * n + c2] = #CELLMARK
+				EndIf
+			Next
+		Next
+	EndIf
+	If found = n
+		p_Win()
+	Else
+		p_Play(1)
+	EndIf
+EndFunction
+
+Function p_ToggleMark(r, c)
+	Local k = r * n + c
+	If (cells[k] = #CELLCAT) Or (cells[k] = #CELLWRONG) Then Return
+	p_Remember()
+	If cells[k] = #CELLMARK
+		cells[k] = #CELLEMPTY
+	Else
+		cells[k] = #CELLMARK
+	EndIf
+	p_Play(3)
+EndFunction
+
+Function p_TryCat(r, c)
+	Local k = r * n + c
+	If (cells[k] = #CELLCAT) Or (cells[k] = #CELLWRONG) Then Return
+	If cells[k] = #CELLMARK
+		p_Say("That cell is marked.", "Unmark it first.")
+		Return
+	EndIf
+	If solution[r] = c
+		p_Remember()
+		p_Say("Purr! That is right.", "")
+		p_PutCat(r, c)
+	Else
+		cells[k] = #CELLWRONG
+		hearts = hearts - 1
+		p_Play(2)
+		p_Say("Hiss! No cat lives", "there.")
+		If hearts = 0 Then gstate = #STLOST
+	EndIf
+EndFunction
+
+; Could a cat still go here, judging by the cats already found?
+Function p_Possible(r, c)
+	Local k = r * n + c
+	If (cells[k] = #CELLCAT) Or (cells[k] = #CELLWRONG) Then Return(False)
+	For Local r2 = 0 To n - 1
+		If cells[r2 * n + solution[r2]] = #CELLCAT
+			If p_Conflict(r, c, r2, solution[r2]) = True Then Return(False)
+		EndIf
+	Next
+	Return(True)
+EndFunction
+
+; Places the cat that is easiest to work out and says why
+Function p_Hint()
+	If hints = 0
+		p_Say("No hints left.", "")
+		Return
+	EndIf
+	Local rows = {}
+	Local cols = {}
+	Local rooms = {}
+	For Local i = 0 To n - 1
+		rows[i] = 0
+		cols[i] = 0
+		rooms[i] = 0
+	Next
+	For Local r = 0 To n - 1
+		For Local c = 0 To n - 1
+			If p_Possible(r, c) = True
+				rows[r] = rows[r] + 1
+				cols[c] = cols[c] + 1
+				rooms[room[r * n + c]] = rooms[room[r * n + c]] + 1
+			EndIf
+		Next
+	Next
+
+	; choose the cat with the fewest alternatives
+	Local pick = -1
+	Local least = 1000
+	For Local r = 0 To n - 1
+		Local c = solution[r]
+		If cells[r * n + c] <> #CELLCAT
+			Local few = Min(rows[r], Min(cols[c], rooms[room[r * n + c]]))
+			If few < least
+				least = few
+				pick = r
+			EndIf
+		EndIf
+	Next
+	Local c = solution[pick]
+	If rooms[room[pick * n + c]] = 1
+		p_Say("Its room had only", "one spot left.")
+	ElseIf rows[pick] = 1
+		p_Say("Row " .. (pick + 1) .. " had only", "one spot left.")
+	ElseIf cols[c] = 1
+		p_Say("Column " .. (c + 1) .. " had only", "one spot left.")
+	Else
+		p_Say("Here is a cat to", "get you going.")
+	EndIf
+	p_Remember()
+	hints = hints - 1
+	hintused = True
+	p_PutCat(pick, c)
+EndFunction
+
+; ================================================================ input
+
+Function p_Press(id)
+	If id = #BTCAT
+		tool = #CELLCAT
+	ElseIf id = #BTMARK
+		tool = #CELLMARK
+	ElseIf id = #BTHINT
+		p_Hint()
+	ElseIf id = #BTUNDO
+		p_Undo()
+	ElseIf id = #BTAUTO
+		prefs.automark = 1 - prefs.automark
+		SavePrefs(prefs)
+	ElseIf id = #BTSOUND
+		prefs.sound = 1 - prefs.sound
+		SavePrefs(prefs)
+	ElseIf id = #BTNEW
+		p_NewPuzzle()
+	ElseIf id = #BTRETRY
+		p_StartBoard()
+	ElseIf id = #BTHELP
+		gstate = #STHELP
+	ElseIf id = #BTCLOSE
+		gstate = #STPLAY
+		lasttime = GetTimer(1)
+	ElseIf id > #BTSIZE
+		n = id - #BTSIZE
+		prefs.boardsize = n
+		SavePrefs(prefs)
+		p_NewPuzzle()
+	EndIf
+	p_Redraw()
+EndFunction
+
+; Board cell under the mouse as row and column, or -1, -1
+Function p_CellAt(x, y)
+	If (x < #BOARDX) Or (y < #BOARDY) Then Return(-1, -1)
+	If (x >= #BOARDX + #BOARDPIX) Or (y >= #BOARDY + #BOARDPIX) Then Return(-1, -1)
+	For Local i = 0 To n - 1
+		If y < #BOARDY + p_Grid(i + 1)
+			For Local j = 0 To n - 1
+				If x < #BOARDX + p_Grid(j + 1) Then Return(i, j)
+			Next
+		EndIf
+	Next
+	Return(-1, -1)
+EndFunction
+
+Function p_OnMouse(msg)
+	Local x = MouseX()
+	Local y = MouseY()
+
+	; a click skips the victory dance
+	If (gstate = #STWON) And (wintick < 20)
+		wintick = 20
+		p_Redraw()
+		Return
+	EndIf
+
+	If msg.action = "OnMouseDown"
+		For Local i = 0 To btcount - 1
+			Local b = buttons[i]
+			If (x >= b.x) And (y >= b.y) And (x < b.x + b.w) And (y < b.y + b.h)
+				p_Press(b.id)
+				Return
+			EndIf
+		Next
+	EndIf
+
+	If gstate = #STPLAY
+		Local r, c = p_CellAt(x, y)
+		If r >= 0
+			showcursor = False
+			If (msg.action = "OnRightMouseDown") Or (tool = #CELLMARK)
+				p_ToggleMark(r, c)
+			Else
+				p_TryCat(r, c)
+			EndIf
+			p_Redraw()
+		EndIf
+	EndIf
+EndFunction
+
+Function p_OnKey(msg)
+	Local key = msg.key
+	If gstate = #STHELP
+		If (key = "ESC") Or (key = "RETURN") Or (key = "ENTER") Then p_Press(#BTCLOSE)
+		Return
+	EndIf
+	If gstate <> #STPLAY Then Return
+
+	If key = "UP"
+		curr = (curr + n - 1) % n
+	ElseIf key = "DOWN"
+		curr = (curr + 1) % n
+	ElseIf key = "LEFT"
+		curc = (curc + n - 1) % n
+	ElseIf key = "RIGHT"
+		curc = (curc + 1) % n
+	ElseIf (key = "RETURN") Or (key = "ENTER")
+		p_TryCat(curr, curc)
+	ElseIf (key = "SPACE") Or (key = " ")
+		p_ToggleMark(curr, curc)
+	Else
+		Return
+	EndIf
+	If gstate = #STPLAY Then showcursor = True
+	p_Redraw()
+EndFunction
+
+; Runs ten times per second
+Function p_Tick()
+	Local now = GetTimer(1)
+	If gstate = #STPLAY
+		elapsed = elapsed + now - lasttime
+		If Int(elapsed / 1000) <> lastsecond
+			lastsecond = Int(elapsed / 1000)
+			; now and then a cat blinks
+			blinkroom = Rnd(n * 3)
+			p_Redraw()
+		ElseIf blinkroom >= 0
+			blinkroom = -1
+			p_Redraw()
+		EndIf
+	ElseIf (gstate = #STWON) And (wintick < 20)
+		wintick = wintick + 1
+		p_Redraw()
+	EndIf
+	lasttime = now
+EndFunction
+
+; ================================================================ main program
+
+LoadPrefs(prefs)
+n = prefs.boardsize
+If (n < #MINSIZE) Or (n > #MAXSIZE) Then n = 6
+
+OpenFont(1, #SANS, 15)
+OpenFont(2, #SANS, 17)
+OpenFont(3, #SANS, 22)
+OpenFont(4, #SANS, 32)
+SetFillStyle(#FILLCOLOR)
+SetFormStyle(#ANTIALIAS)
+
+StartTimer(1)
+p_MakeSounds()
+
+BeginDoubleBuffer()
+Box(0, 0, 800, 600, #COLBACK)
+p_NewPuzzle()
+
+; show the rules to first-time players
+If prefs.solved = 0
+	gstate = #STHELP
+	p_Redraw()
+EndIf
+
+InstallEventHandler({OnMouseDown = p_OnMouse, OnRightMouseDown = p_OnMouse, OnKeyDown = p_OnKey})
+SetInterval(1, p_Tick, 100)
+
+Repeat
+	WaitEvent
+Forever
