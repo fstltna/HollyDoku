@@ -33,6 +33,18 @@ Hollywood HollyDoku.hws
 Hollywood HollyDoku.hws -compile HollyDoku -exetype <platform>
 ```
 
+## Building the snap
+
+Hollywood can't run inside the snap build, so compile the game first and let snapcraft pack the result:
+
+```
+./build-linux.sh
+snapcraft
+sudo snap install --dangerous ./hollydoku_*_amd64.snap
+```
+
+Set `HOLLYWOOD=/path/to/Hollywood` if Hollywood is not at `../Hollywood`.
+
 ## License
 
 GNU General Public License v3. See [LICENSE](LICENSE).

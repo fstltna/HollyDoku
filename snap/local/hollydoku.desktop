@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=HollyDoku
+GenericName=Logic Puzzle
+Comment=Find a home for every cat
+Exec=hollydoku
+Icon=${SNAP}/meta/gui/hollydoku.png
+Terminal=false
+Categories=Game;LogicGame;
+Keywords=cat;puzzle;logic;sudoku;queens;
